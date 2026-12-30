@@ -23,8 +23,10 @@ COPY tsconfig.base.json ./
 
 # Install all dependencies
 RUN npm ci --workspace=@clawbot/shared --workspace=@clawbot/agent-runtime \
-    # Remove musl native binary — container is Debian (glibc), SDK falls back to glibc variant
-    && rm -rf node_modules/@anthropic-ai/claude-agent-sdk-linux-*-musl
+    # Remove musl native binary — container is Debian (glibc), SDK falls back to glibc variant.
+    # npm may hoist the SDK to the root or nest it in the workspace, so clean both.
+    && rm -rf node_modules/@anthropic-ai/claude-agent-sdk-linux-*-musl \
+              agent-runtime/node_modules/@anthropic-ai/claude-agent-sdk-linux-*-musl
 
 # Build shared first, then agent-runtime
 COPY shared/ shared/
