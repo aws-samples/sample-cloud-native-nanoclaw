@@ -78,6 +78,11 @@ if [ "$DEPLOY_MODE" = "agentcore" ]; then
   # --platform-version needs AWS CLI >= 2.37.9
   aws bedrock-agentcore-control update-agent-runtime help 2>/dev/null | grep -q -- '--platform-version' \
     || fail "AWS CLI $(aws --version 2>&1 | awk '{print $1}') lacks --platform-version for AgentCore; upgrade to aws-cli >= 2.37.9"
+  # V2 also gets a build warmup hook, which needs AWS CLI >= 2.40.0
+  if [ "$AGENTCORE_PLATFORM_VERSION" = "V2" ]; then
+    aws bedrock-agentcore-control update-agent-runtime help 2>/dev/null | grep -q -- '--hooks-configuration' \
+      || fail "AWS CLI $(aws --version 2>&1 | awk '{print $1}') lacks --hooks-configuration for AgentCore; upgrade to aws-cli >= 2.40.0"
+  fi
 fi
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -278,6 +283,14 @@ ENV_VARS_JSON=$(jq -n \
 # distro's own defaults, preserved here since we override the var.) Disabled wins
 # over the distro's enabled-list; parent-context extraction is manual (server.ts).
 
+# Build warmup hook (V2 only): AgentCore calls POST /warmup while it prepares the
+# snapshot, so new sessions don't wait for first-time file reads. See
+# agent-runtime/src/warmup.ts. An update without this flag removes the hook.
+HOOKS_ARGS=()
+if [ "$AGENTCORE_PLATFORM_VERSION" = "V2" ]; then
+  HOOKS_ARGS=(--hooks-configuration '{"build":{"warmup":{"action":{"httpPost":{"path":"/warmup"}}}}}')
+fi
+
 # Check if runtime already exists
 EXISTING_RUNTIME_ARN=""
 EXISTING_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes --region "$REGION" 2>/dev/null || echo '{"agentRuntimes":[]}')
@@ -295,6 +308,7 @@ if [ -n "$EXISTING_RUNTIME_ARN" ]; then
     --network-configuration '{"networkMode":"PUBLIC"}' \
     --environment-variables "$ENV_VARS_JSON" \
     --platform-version "$AGENTCORE_PLATFORM_VERSION" \
+    ${HOOKS_ARGS[@]+"${HOOKS_ARGS[@]}"} \
     --region "$REGION" 2>&1) || fail "Failed to update AgentCore runtime: $UPDATE_RESULT"
 
   NEW_VERSION=$(echo "$UPDATE_RESULT" | jq -r '.agentRuntimeVersion // "unknown"')
@@ -309,6 +323,7 @@ else
     --network-configuration '{"networkMode":"PUBLIC"}' \
     --environment-variables "$ENV_VARS_JSON" \
     --platform-version "$AGENTCORE_PLATFORM_VERSION" \
+    ${HOOKS_ARGS[@]+"${HOOKS_ARGS[@]}"} \
     --region "$REGION" 2>&1)
 
   AGENTCORE_RUNTIME_ARN=$(echo "$CREATE_RESULT" | jq -r '.agentRuntimeArn // empty')
@@ -324,7 +339,7 @@ log "Step 9: Waiting for AgentCore runtime to be READY"
 AGENTCORE_ID=$(echo "$AGENTCORE_RUNTIME_ARN" | awk -F'/' '{print $NF}')
 
 # V2 create/update prepares + snapshots the environment, which takes several
-# minutes (V1 is seconds), so the 10-minute budget below covers both.
+# minutes (V1 is seconds) plus up to 2 for the warmup hook, so the 10-minute budget below covers both.
 for i in $(seq 1 60); do
   STATUS=$(aws bedrock-agentcore-control get-agent-runtime \
     --agent-runtime-id "$AGENTCORE_ID" \

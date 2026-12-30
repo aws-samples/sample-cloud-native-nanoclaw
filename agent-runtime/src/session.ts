@@ -195,6 +195,29 @@ export async function ensureResumeTranscript(
 import { isExcludedPath } from './sync-utils.js';
 
 /**
+ * Parallel S3 downloads per directory. A workspace is often ~1000 small files at
+ * ~60ms each, i.e. a minute one by one. Stays under the SDK's 50-socket pool.
+ */
+const DOWNLOAD_CONCURRENCY = 32;
+
+/** Run `work` over `items`, a few at a time. Rejects on the first error and starts no more. */
+async function forEachConcurrent<T>(items: T[], work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      try {
+        await work(item);
+      } catch (err) {
+        next = items.length;
+        throw err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, items.length) }, worker));
+}
+
+/**
  * HeadObject ETag check for a single file. Re-downloads only if ETag changed.
  */
 async function downloadFileIfChanged(
@@ -357,12 +380,12 @@ async function downloadDirectory(
       }),
     );
 
-    for (const obj of resp.Contents ?? []) {
-      if (!obj.Key) continue;
+    await forEachConcurrent(resp.Contents ?? [], async (obj) => {
+      if (!obj.Key) return;
       const rel = obj.Key.slice(prefix.length).replace(/^\/+/, '');
-      if (!rel) continue;
+      if (!rel) return;
       // Skip excluded directories (.git, node_modules, etc.)
-      if (isExcludedPath(rel)) continue;
+      if (isExcludedPath(rel)) return;
       // Record ETag from ListObjectsV2 response (available without extra call)
       if (state && obj.ETag) {
         state.recordEtag(obj.Key, obj.ETag);
@@ -371,7 +394,7 @@ async function downloadDirectory(
         state.recordDownloadedKey(prefix, obj.Key);
       }
       await downloadFile(s3, bucket, obj.Key, join(localDir, rel), logger, state);
-    }
+    });
 
     continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
   } while (continuationToken);
@@ -449,11 +472,11 @@ async function downloadSessionDirectory(
     );
   }
 
-  for (const obj of [...others, ...latestByProject.values()]) {
+  await forEachConcurrent([...others, ...latestByProject.values()], async (obj) => {
     if (state && obj.etag) state.recordEtag(obj.key, obj.etag);
     if (state) state.recordDownloadedKey(prefix, obj.key);
     await downloadFile(s3, bucket, obj.key, join(localDir, obj.rel), logger, state);
-  }
+  });
 }
 
 async function uploadFile(

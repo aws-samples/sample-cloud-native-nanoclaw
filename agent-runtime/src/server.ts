@@ -1,9 +1,10 @@
 /**
  * ClawBot Cloud — Agent Runtime HTTP Server
  *
- * Runs inside AgentCore microVMs.  Exposes two endpoints:
+ * Runs inside AgentCore microVMs.  Exposes these endpoints:
  *   GET  /ping         — health check (must respond < 100ms)
  *   POST /invocations  — agent execution (long-running, streams result)
+ *   POST /warmup       — AgentCore build hook (deployment time only)
  *
  * Cloud equivalent of NanoClaw's container entrypoint that reads stdin JSON.
  */
@@ -16,6 +17,7 @@ import { registerTask } from './task-registration.js';
 import { startIdleMonitor, resetIdleTimer, pauseIdleTimer } from './idle-monitor.js';
 import { context, propagation, type Context } from '@opentelemetry/api';
 import { withInvocationSpan } from './tracing.js';
+import { runWarmup, WARMUP_TYPE_HEADER } from './warmup.js';
 import type { InvocationPayload } from '@clawbot/shared';
 import { formatOutbound } from '@clawbot/shared/text-utils';
 
@@ -79,6 +81,14 @@ app.get('/ping', { logLevel: 'silent' }, async () => {
     status: busy ? 'HealthyBusy' : 'Healthy',
     time_of_last_update: busy ? now : (lastStatusChange ?? now),
   };
+});
+
+// AgentCore build warmup hook — called while the runtime is created/updated, never
+// for a session. Responds only once the work is done (see warmup.ts).
+app.post('/warmup', async (request) => {
+  const type = request.headers[WARMUP_TYPE_HEADER];
+  await runWarmup(Array.isArray(type) ? type[0] : type, logger);
+  return { status: 'ok' };
 });
 
 // Agent execution endpoint — async fire-and-forget

@@ -18,7 +18,8 @@
  *   - Session resumption via sessionId
  */
 
-import { execSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'fs';
 import { writeFile, mkdir } from 'fs/promises';
 import path from 'path';
@@ -49,6 +50,7 @@ const SESSION_BUCKET = process.env.SESSION_BUCKET || '';
 const DEFAULT_MODEL = 'global.anthropic.claude-sonnet-4-6';
 const secretsManager = new SecretsManagerClient({});
 const MCP_PACKAGES_DIR = '/home/node/.mcp-packages';
+const execFileAsync = promisify(execFile);
 
 // Reply-type MCP tools deliver their own message to the channel. Narration that
 // accompanies only these would duplicate what the tool already sends, so we don't
@@ -62,6 +64,7 @@ const REPLY_TOOL_NAMES = new Set([
 // Dynamic MCP server helpers
 // ---------------------------------------------------------------------------
 
+/** Never rejects: configs whose packages can't be installed are dropped instead. */
 async function installMcpPackages(
   configs: ResolvedMcpConfig[],
   logger: pino.Logger,
@@ -84,13 +87,14 @@ async function installMcpPackages(
 
   if (packagesToInstall.length === 0) return;
 
-  fs.mkdirSync(MCP_PACKAGES_DIR, { recursive: true });
   logger.info({ packages: packagesToInstall }, 'Installing MCP npm packages');
 
   try {
-    execSync(
-      `npm install --prefix ${MCP_PACKAGES_DIR} ${packagesToInstall.join(' ')}`,
-      { timeout: 120_000, stdio: 'pipe' },
+    fs.mkdirSync(MCP_PACKAGES_DIR, { recursive: true });
+    await execFileAsync(
+      'npm',
+      ['install', '--prefix', MCP_PACKAGES_DIR, ...packagesToInstall],
+      { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
     );
     logger.info('MCP npm packages installed successfully');
   } catch (err) {
@@ -220,6 +224,12 @@ async function _handleInvocation(
     learningsPrefix: memoryPaths.learnings,
   };
 
+  // 1b. Install MCP server npm packages. Independent of the workspace, so it runs
+  //     alongside the sync below and is awaited before the agent starts.
+  const mcpPackagesReady = payload.mcpConfigs?.length
+    ? installMcpPackages(payload.mcpConfigs, logger)
+    : undefined;
+
   // 2. Two-path sync from S3 → local workspace
   if (syncState.initialized) {
     // Subsequent request on the same microVM/task → incremental
@@ -260,16 +270,15 @@ async function _handleInvocation(
     '/workspace/learnings',
   ]);
   syncState.initialized = true;
+  logger.info({ botId, groupJid }, 'Workspace ready');
 
   // 2d. Download inbound attachments to /workspace/group/attachments/
   if (payload.attachments?.length) {
     await downloadAttachments(s3, SESSION_BUCKET, payload.attachments, logger);
   }
 
-  // 2e. Install MCP server npm packages
-  if (payload.mcpConfigs?.length) {
-    await installMcpPackages(payload.mcpConfigs, logger);
-  }
+  // 2e. MCP server npm packages (started in 1b)
+  await mcpPackagesReady;
 
   // 3. Copy bot operating manual to ~/.claude/CLAUDE.md if not present (first run)
   const TEMPLATES = '/app/templates';

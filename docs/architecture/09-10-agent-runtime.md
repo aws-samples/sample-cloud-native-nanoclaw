@@ -61,7 +61,8 @@ clawbot-agent 容器 (ARM64, node:22-slim)
 │
 ├── Fastify HTTP 服务 (:8080)
 │   ├── POST /invocations   → Agent 执行入口
-│   └── GET  /ping          → 健康检查 (Healthy / HealthyBusy)
+│   ├── GET  /ping          → 健康检查 (Healthy / HealthyBusy)
+│   └── POST /warmup        → AgentCore V2 构建期预热 hook (仅部署时调用)
 │
 ├── Claude Agent SDK (@anthropic-ai/claude-agent-sdk)
 │   ├── query() — 流式消息处理
@@ -82,7 +83,8 @@ clawbot-agent 容器 (ARM64, node:22-slim)
 ├── S3 Client (Scoped via STS ABAC)
 │   ├── 首次请求: syncFromS3 — 全量下载 session + bot CLAUDE.md + group + learnings
 │   │              （session 目录只下载每个 projects/<hash>/ 下最新的 .jsonl，
-│   │               历次 model 切换遗留的旧 JSONL 被跳过以省下载成本）
+│   │               历次 model 切换遗留的旧 JSONL 被跳过以省下载成本；
+│   │               每个目录 32 个文件并发下载）
 │   ├── 后续请求: incrementalSyncFromS3 — 跳过 session 目录，基于 ETag 增量同步记忆文件
 │   ├── 恢复前:   ensureResumeTranscript — 要恢复的 session 不在本地时从 S3 单独下载
 │   │              （最新的 JSONL 可能来自一次失败的新会话）；S3 上也没有则新开 session
@@ -807,7 +809,7 @@ AgentCore runtimeSessionId = "{bot_id}---{group_jid}"
 Dispatcher: InvokeAgentRuntime(runtimeSessionId=新)
     │
     ▼
-AgentCore: 创建 microVM → 拉取容器镜像 → 启动 HTTP 服务
+AgentCore: 创建 microVM → 从快照恢复 (V2) / 拉取镜像并启动 HTTP 服务 (V1)
     │
     ▼
 Agent: /invocations 收到请求
@@ -826,6 +828,18 @@ AgentCore: session 状态 → Idle
         └── microVM 销毁, 内存清零
             下次消息 → 创建新 session → syncFromS3() 恢复
 ```
+
+**冷启动预热 (platform V2)：**
+
+V2 在部署时启动一次容器并做快照，之后每个 session 都从快照恢复：进程内存完整保留，镜像文件则在首次读取时才加载。Claude Code 的二进制约 350 MB，不预热时启动它要 50 秒以上。`deploy.sh` 因此配置了[构建期预热 hook](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-v2-optimize.html)，AgentCore 在每次 create/update 时调用两次 `POST /warmup`（实现见 `agent-runtime/src/warmup.ts`），两次共用 120 秒：
+
+| 阶段 | 时机 | 做什么 |
+|------|------|--------|
+| `memory` | 快照之前 | 解析一次 AWS 凭证，让 SDK 按需加载的 provider 模块进入内存（client 用完即弃） |
+| `disk` | 快照之后，在一次性 microVM 上 | 按真实请求的方式启动 Claude Code 和 MCP Server（不调用模型），并离线跑一遍 npm 和 uv |
+
+- `memory` 阶段留下的内容由**所有租户的 session 共享**，不能留下凭证、TLS 连接或随机状态，也不能预启动 Claude Code 进程给 session 使用。
+- 预热步骤失败只记 warn 日志，不会让部署失败。结果在 runtime 日志组的 `build-logs-` 流中，搜索 `Warmup step`。
 
 **优化与防御：**
 - S3 恢复状态绑定到 `scopedClients._restored`，凭证重建时自动重置
