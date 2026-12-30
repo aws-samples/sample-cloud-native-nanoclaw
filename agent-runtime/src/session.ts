@@ -45,7 +45,8 @@ export async function syncFromS3(
 ): Promise<void> {
   // 1. Download session directory → /home/node/.claude/, keeping only the
   //    most-recent JSONL per Claude project (older transcripts accumulate in
-  //    S3 over model switches; SDK `continue: true` only ever uses the latest)
+  //    S3 over model switches; SDK `continue: true` only ever uses the latest).
+  //    ensureResumeTranscript() fetches a different session to resume if needed.
   await downloadSessionDirectory(s3, bucket, paths.sessionPath, CLAUDE_DIR, logger, state);
 
   // 2. Download bot CLAUDE.md → /home/node/.claude/CLAUDE.md
@@ -135,6 +136,56 @@ export async function incrementalSyncFromS3(
   if (paths.learningsPrefix) {
     await downloadDirectoryIncremental(s3, bucket, paths.learningsPrefix, join(WORKSPACE_BASE, 'learnings'), logger, state);
   }
+}
+
+/**
+ * Make sure the transcript for `sessionId` is on local disk before the SDK is
+ * asked to resume it. Returns false if it exists neither locally nor in S3.
+ *
+ * The sync functions above don't guarantee this: a full sync only keeps the
+ * newest transcript, and an incremental sync skips session state. The newest
+ * one is not always the recorded session. A run that fails right after a forced
+ * new session (e.g. switching to an unsupported model) still uploads its
+ * transcript, while the control plane keeps pointing at the previous session.
+ */
+export async function ensureResumeTranscript(
+  s3: S3Client,
+  bucket: string,
+  sessionPath: string,
+  sessionId: string,
+  logger: pino.Logger,
+  state?: SyncState,
+): Promise<boolean> {
+  const isTranscript = (rel: string) =>
+    SESSION_JSONL_RE.test(rel) && rel.endsWith(`/${sessionId}.jsonl`);
+
+  try {
+    const local = await readdir(join(CLAUDE_DIR, 'projects'), { recursive: true });
+    if (local.some((rel) => isTranscript(`projects/${rel}`))) return true;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+
+  let continuationToken: string | undefined;
+  do {
+    const resp = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: `${sessionPath}projects/`,
+        ContinuationToken: continuationToken,
+      }),
+    );
+    for (const { Key: key } of resp.Contents ?? []) {
+      const rel = key?.slice(sessionPath.length);
+      if (!key || !rel || !isTranscript(rel)) continue;
+      await downloadFile(s3, bucket, key, join(CLAUDE_DIR, rel), logger, state);
+      logger.info({ sessionId, key }, 'Downloaded transcript of the session to resume');
+      return true;
+    }
+    continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return false;
 }
 
 // ---------------------------------------------------------------------------

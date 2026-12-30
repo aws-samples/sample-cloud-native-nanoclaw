@@ -34,7 +34,7 @@ import type { InvocationPayload, InvocationResult, Attachment, ResolvedMcpConfig
 import {
   syncFromS3,
   incrementalSyncFromS3, incrementalSyncToS3,
-  downloadSkills, type SyncPaths,
+  downloadSkills, ensureResumeTranscript, type SyncPaths,
 } from './session.js';
 import { syncState } from './sync-state.js';
 import { buildAppendContent } from './system-prompt.js';
@@ -206,7 +206,7 @@ async function _handleInvocation(
   // task (ECS) is 1:1 bound to this (botId, groupJid), so no cross-session
   // state leakage is possible. SDK `continue: false` alone is sufficient to
   // start a fresh conversation on model/provider change.
-  const forceNewSession = !!payload.forceNewSession;
+  let forceNewSession = !!payload.forceNewSession;
 
   // 1. Get scoped credentials (STS ABAC — userId + botId tags)
   logger.info({ botId, userId }, 'Acquiring scoped credentials');
@@ -235,6 +235,22 @@ async function _handleInvocation(
       await downloadSkills(s3, SESSION_BUCKET, payload.skills, logger);
     }
     await syncFromS3(s3, SESSION_BUCKET, syncPaths, logger, syncState);
+  }
+
+  // The session to resume may not be the one the sync kept locally. If its
+  // transcript is gone altogether, start fresh: resuming would fail on this and
+  // every later message until the user resets the session.
+  if (payload.resumeSessionId && !forceNewSession) {
+    const available = await ensureResumeTranscript(
+      s3, SESSION_BUCKET, sessionPath, payload.resumeSessionId, logger, syncState,
+    );
+    if (!available) {
+      logger.warn(
+        { botId, groupJid, resumeSessionId: payload.resumeSessionId },
+        'Transcript of the session to resume not found, starting a new session',
+      );
+      forceNewSession = true;
+    }
   }
 
   // Take local snapshot before agent runs (for upload optimization)
