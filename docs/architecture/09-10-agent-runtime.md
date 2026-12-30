@@ -84,6 +84,8 @@ clawbot-agent 容器 (ARM64, node:22-slim)
 │   │              （session 目录只下载每个 projects/<hash>/ 下最新的 .jsonl，
 │   │               历次 model 切换遗留的旧 JSONL 被跳过以省下载成本）
 │   ├── 后续请求: incrementalSyncFromS3 — 跳过 session 目录，基于 ETag 增量同步记忆文件
+│   ├── 恢复前:   ensureResumeTranscript — 要恢复的 session 不在本地时从 S3 单独下载
+│   │              （最新的 JSONL 可能来自一次失败的新会话）；S3 上也没有则新开 session
 │   └── 结束时:   incrementalSyncToS3   — 基于 mtime+size 快照上传变更文件
 │
 ├── 系统依赖
@@ -294,7 +296,8 @@ import { syncState } from './sync-state.js';
 
 export async function handleInvocation(payload: InvocationPayload): Promise<InvocationResult> {
   const { botId, botName, groupJid, userId, prompt, sessionPath, memoryPaths,
-          attachments, isScheduledTask, maxTurns, forceNewSession } = payload;
+          attachments, isScheduledTask, maxTurns, resumeSessionId } = payload;
+  let { forceNewSession } = payload;
 
   setBusy();
 
@@ -317,6 +320,11 @@ export async function handleInvocation(payload: InvocationPayload): Promise<Invo
     } else {
       // 首次请求：全量。session 目录只下载每个 projects/<hash>/ 最新 JSONL。
       await syncFromS3(scopedClients.s3, SESSION_BUCKET, syncPaths, logger, syncState);
+    }
+    // 确保要恢复的 session JSONL 在本地；彻底缺失时改为新开 session，避免每条消息都恢复失败。
+    if (resumeSessionId && !forceNewSession) {
+      forceNewSession = !(await ensureResumeTranscript(
+        scopedClients.s3, SESSION_BUCKET, sessionPath, resumeSessionId, logger, syncState));
     }
 
     // ── 3. 记录本地快照（上传阶段用于 mtime+size 对比，跳过未变更文件） ──
