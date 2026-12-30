@@ -15,7 +15,7 @@ function delay(ms: number): Promise<void> {
 }
 
 /** Wait for the SDK's background connections without racing a pending connect. */
-async function waitForConnections(
+export async function waitForConnections(
   agent: Query,
   connectionTimeoutMs: number,
 ): Promise<McpServerStatus[]> {
